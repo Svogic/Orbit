@@ -146,6 +146,12 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     private let feedbackGenerator = UIImpactFeedbackGenerator(style: .medium)
     private let completionFeedback = UINotificationFeedbackGenerator()
+    private var autoStitchFired = false
+
+    /// Starts stitching on its own once every dot has been captured.
+    @Published var autoStitchWhenComplete: Bool = UserDefaults.standard.object(forKey: "orbit_autoStitch") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(autoStitchWhenComplete, forKey: "orbit_autoStitch") }
+    }
     private let stitcher = MetalStitcher()
     private var lockCancellable: AnyCancellable?
 
@@ -277,6 +283,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     }
 
     private func clearCaptureStateOnly() {
+        autoStitchFired = false
         capturedTiles.removeAll()
         stitchedImage = nil
         isPresentingViewer = false
@@ -478,6 +485,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     /// Removes the most recently captured tile and re-enables its guide target dot if applicable.
     func undoLastCapture() {
         guard let removed = capturedTiles.popLast() else { return }
+        autoStitchFired = false
         if let targetIdx = removed.targetIndex, targetIdx < targets.count {
             let stillCovered = capturedTiles.contains { $0.targetIndex == targetIdx }
             if !stillCovered {
@@ -496,6 +504,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     /// Manually captures the current frame in either 1x ARKit or 0.5x Ultra-Wide mode.
     func manualCapture() {
+        guard !isStitching, !isPresentingViewer else { return }
         if lensMode == .wide1x {
             guard let frame = session.currentFrame else { return }
             let forward = cameraForwardVector(from: frame.camera.transform)
@@ -691,6 +700,14 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         )
     }
 
+    func sessionWasInterrupted(_ session: ARSession) {
+        DispatchQueue.main.async {
+            if !self.capturedTiles.isEmpty {
+                self.errorMessage = "Tracking was interrupted. If new shots don't line up, reset and start again."
+            }
+        }
+    }
+
     func session(_ session: ARSession, didFailWithError error: Error) {
         DispatchQueue.main.async {
             self.errorMessage = "ARSession error: \(error.localizedDescription)"
@@ -783,7 +800,8 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         let isWithinThreshold = nearest.angleDegrees <= threshold
         let isSteady = angularVelocityDeg <= maxAngularVelocityDegPerSec
 
-        if isWithinThreshold && isSteady && autoCaptureEnabled && !isStitching && !isCapturingFrame {
+        if isWithinThreshold && isSteady && autoCaptureEnabled && !isStitching && !isPresentingViewer && !isCapturingFrame
+            && capturedTiles.count < targets.count + 12 {
             if activeTargetIndex != nearest.index {
                 if let prev = activeTargetIndex, prev < targets.count {
                     updateTargetNodeAppearance(id: targets[prev].id, isCaptured: targets[prev].isCaptured, isHighlighted: false)
@@ -826,8 +844,19 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     // MARK: - Frame Capture
 
+    /// Each tile is a full 12MP YUV copy (about 18 MB). Cap extra shots so a long session can't run the iPhone out of memory.
+    private var tileLimitReached: Bool {
+        if capturedTiles.count >= targets.count + 12 {
+            DispatchQueue.main.async {
+                if self.errorMessage == nil { self.errorMessage = "Shot limit reached. Tap Stitch, or undo a shot." }
+            }
+            return true
+        }
+        return false
+    }
+
     private func captureARFrame(_ frame: ARFrame, targetIndex: Int?) {
-        guard !isCapturingFrame else { return }
+        guard !isCapturingFrame, !tileLimitReached else { return }
         isCapturingFrame = true
 
         if !lockController.isLocked {
@@ -859,7 +888,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         cameraTransform: simd_float4x4,
         targetIndex: Int?
     ) {
-        guard !isCapturingFrame else { return }
+        guard !isCapturingFrame, !tileLimitReached else { return }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         isCapturingFrame = true
 
@@ -926,6 +955,12 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
             self.captureFlashTrigger += 1
             if self.isSphereComplete {
                 self.completionFeedback.notificationOccurred(.success)
+                if self.autoStitchWhenComplete && !self.autoStitchFired {
+                    self.autoStitchFired = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                        if self.isSphereComplete && !self.isStitching { self.stitchPanorama() }
+                    }
+                }
             } else {
                 self.feedbackGenerator.impactOccurred()
             }

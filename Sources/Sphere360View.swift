@@ -440,6 +440,7 @@ private struct StitchSettingsSheet: View {
 
                 Section("While capturing") {
                     Toggle("Auto-capture when aligned", isOn: $manager.autoCaptureEnabled)
+                    Toggle("Stitch when all shots are captured", isOn: $manager.autoStitchWhenComplete)
                     Toggle("Match exposure between shots", isOn: $manager.gainCompensationEnabled)
                 }
 
