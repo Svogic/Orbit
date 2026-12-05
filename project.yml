@@ -1,0 +1,48 @@
+name: Orbit
+options:
+  bundleIdPrefix: com.local
+targets:
+  Orbit:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+      - path: Assets.xcassets
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Orbit
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "3"
+        NSCameraUsageDescription: Capture the shots that make up a 360° photo.
+        NSPhotoLibraryAddUsageDescription: Save finished 360° photos to your Photos library.
+        NSMotionUsageDescription: Track device orientation while you capture a 360° photo.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UIViewControllerBasedStatusBarAppearance: false
+        UIRequiredDeviceCapabilities:
+          - arm64
+          - metal
+          - arkit
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        PRODUCT_BUNDLE_IDENTIFIER: com.local.Orbit
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        MTL_FAST_MATH: YES
+    dependencies:
+      - sdk: ARKit.framework
+      - sdk: AVFoundation.framework
+      - sdk: SceneKit.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: MetalPerformanceShaders.framework
+      - sdk: Photos.framework
+      - sdk: CoreMotion.framework
+      - sdk: ImageIO.framework
+      - sdk: CoreImage.framework
