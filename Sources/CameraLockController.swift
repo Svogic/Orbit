@@ -142,7 +142,22 @@ final class CameraLockController: ObservableObject {
                 targetDuration = maxDuration
             }
 
-            let targetISO = min(max(device.iso, device.activeFormat.minISO), device.activeFormat.maxISO)
+            var targetISO = min(max(device.iso, device.activeFormat.minISO), device.activeFormat.maxISO)
+
+            // Sky protection: auto-exposure from the first shot often clips bright skies when
+            // that shot faces trees or ground, so expose a little darker than it chose.
+            let biasStops = UserDefaults.standard.object(forKey: "orbit_skyProtect") as? Double ?? 0.7
+            if biasStops > 0.01 {
+                let factor = pow(2.0, -biasStops)
+                let minSeconds = CMTimeGetSeconds(minDuration)
+                var seconds = CMTimeGetSeconds(targetDuration) * factor
+                if seconds < minSeconds {
+                    // Shutter is already at its fastest: make up the difference with ISO.
+                    targetISO = max(device.activeFormat.minISO, targetISO * Float(seconds / minSeconds))
+                    seconds = minSeconds
+                }
+                targetDuration = CMTimeMakeWithSeconds(seconds, preferredTimescale: 1_000_000)
+            }
 
             if device.isExposureModeSupported(.custom) {
                 device.setExposureModeCustom(duration: targetDuration, iso: targetISO, completionHandler: nil)

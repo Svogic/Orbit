@@ -290,7 +290,10 @@ struct SphereViewerView: View {
             ("GPano:CroppedAreaImageHeightPixels", "\(height)"),
             ("GPano:CroppedAreaLeftPixels", "0"),
             ("GPano:CroppedAreaTopPixels", "0"),
-            ("GPano:StitchingSoftware", "Sphere360 iOS Metal Stitcher")
+            ("GPano:InitialViewHeadingDegrees", "0"),
+            ("GPano:InitialViewPitchDegrees", "0"),
+            ("GPano:InitialViewHorizontalFOVDegrees", "90"),
+            ("GPano:StitchingSoftware", "Orbit")
         ]
 
         for (path, value) in tags {
@@ -298,7 +301,7 @@ struct SphereViewerView: View {
         }
 
         let options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: 0.94
+            kCGImageDestinationLossyCompressionQuality: 0.95
         ]
         CGImageDestinationAddImageAndMetadata(destination, cgImage, metadata, options as CFDictionary)
 
@@ -357,6 +360,7 @@ private struct SceneKitSphereView: UIViewRepresentable {
         scene.rootNode.addChildNode(yawNode)
         scnView.pointOfView = pitchNode
 
+        context.coordinator.lastImage = image
         context.coordinator.yawNode = yawNode
         context.coordinator.pitchNode = pitchNode
         context.coordinator.camera = camera
@@ -374,9 +378,13 @@ private struct SceneKitSphereView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: SCNView, context: Context) {
-        if let sphereNode = uiView.scene?.rootNode.childNodes.first(where: { $0.geometry is SCNSphere }),
+        // Only touch the texture when the image really changed; re-assigning it on every SwiftUI
+        // update (gyro toggle, save banner, ...) re-uploads a multi-megapixel texture and stutters.
+        if context.coordinator.lastImage !== image,
+           let sphereNode = uiView.scene?.rootNode.childNodes.first(where: { $0.geometry is SCNSphere }),
            let material = sphereNode.geometry?.firstMaterial {
             material.diffuse.contents = image
+            context.coordinator.lastImage = image
         }
         context.coordinator.setGyroscopeEnabled(useGyroscope)
     }
@@ -389,6 +397,7 @@ private struct SceneKitSphereView: UIViewRepresentable {
         weak var yawNode: SCNNode?
         weak var pitchNode: SCNNode?
         weak var camera: SCNCamera?
+        var lastImage: UIImage?
 
         private let motionManager = CMMotionManager()
         private var gyroEnabled: Bool = false

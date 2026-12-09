@@ -11,6 +11,7 @@ enum MetalStitcherError: LocalizedError {
     case textureAllocationFailed
     case commandBufferFailed
     case imageExportFailed
+    case cancelled
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ enum MetalStitcherError: LocalizedError {
             return "Metal command buffer execution failed."
         case .imageExportFailed:
             return "Failed to export stitched equirectangular CGImage."
+        case .cancelled:
+            return "Stitching cancelled."
         }
     }
 }
@@ -37,6 +40,12 @@ private struct TileProjectionUniforms {
     var vignetteK2: Float
     var exposureGain: Float
     var _pad: Float = 0
+    var camOffset: SIMD3<Float>
+    var sceneDepth: Float
+    var camHeight: Float
+    var seamStart: Float = 0.84
+    var _pad2: Float = 0
+    var _pad3: Float = 0
 }
 
 private struct FinalizeUniforms {
@@ -111,6 +120,9 @@ final class MetalStitcher {
         vignetteStrength: Float = 0.16,
         sharpenStrength: Float = 0.0,
         enableGainCompensation: Bool = true,
+        enableParallax: Bool = true,
+        seamStart: Float = 0.84,
+        shouldCancel: @escaping () -> Bool = { false },
         progressHandler: @escaping (Float, String) -> Void
     ) -> Result<UIImage, Error> {
         guard !tiles.isEmpty else {
@@ -157,7 +169,21 @@ final class MetalStitcher {
         var tileUniformsList: [TileProjectionUniforms] = []
         tileUniformsList.reserveCapacity(tiles.count)
 
-        for tile in tiles {
+        // Parallax: pivot = average camera position; scene depth = median of the per-shot estimates.
+        let positions: [SIMD3<Float>] = tiles.map {
+            SIMD3<Float>($0.cameraTransform.columns.3.x, $0.cameraTransform.columns.3.y, $0.cameraTransform.columns.3.z)
+        }
+        let pivot: SIMD3<Float> = enableParallax
+            ? positions.reduce(SIMD3<Float>(repeating: 0), +) / Float(positions.count)
+            : SIMD3<Float>(repeating: 0)
+        let sortedDepths = tiles.map { $0.sceneDepth }.sorted()
+        let sceneDepth = sortedDepths[sortedDepths.count / 2]
+        let assumedCameraHeight: Float = 1.4
+
+        for (tileIndex, tile) in tiles.enumerated() {
+            var camOffset = enableParallax ? (positions[tileIndex] - pivot) : SIMD3<Float>(repeating: 0)
+            let offsetLength = simd_length(camOffset)
+            if offsetLength > 1.0 { camOffset /= offsetLength }   // ignore tracking glitches
             let c0 = tile.cameraTransform.columns.0
             let c1 = tile.cameraTransform.columns.1
             let c2 = tile.cameraTransform.columns.2
@@ -181,7 +207,11 @@ final class MetalStitcher {
                 outputSize: SIMD2<Float>(Float(outputWidth), Float(outputHeight)),
                 vignetteK1: vignetteStrength,
                 vignetteK2: vignetteStrength * 0.30,
-                exposureGain: expGain
+                exposureGain: expGain,
+                camOffset: camOffset,
+                sceneDepth: sceneDepth,
+                camHeight: assumedCameraHeight,
+                seamStart: seamStart
             ))
         }
 
@@ -208,6 +238,9 @@ final class MetalStitcher {
         }
         pass1CmdBuf.commit()
         pass1CmdBuf.waitUntilCompleted()
+        if let error = pass1CmdBuf.error {
+            return .failure(error)
+        }
 
         // Configure MPS Gaussian blur kernels for 5-level multi-band separation
         let colorBlur = MPSImageGaussianBlur(device: device, sigma: 2.0)
@@ -216,8 +249,14 @@ final class MetalStitcher {
         weightBlur.edgeMode = .clamp
 
         // PASS 2: Stream each tile through projection -> Gaussian/Laplacian pyramid -> band accumulation
+        var stitchError: Error?
         for (index, tile) in tiles.enumerated() {
             autoreleasepool {
+                if stitchError != nil { return }
+                if shouldCancel() {
+                    stitchError = MetalStitcherError.cancelled
+                    return
+                }
                 let frac = 0.08 + 0.78 * (Float(index) / Float(max(1, tiles.count)))
                 progressHandler(frac, "Blending tile \(index + 1) of \(tiles.count)...")
 
@@ -240,6 +279,13 @@ final class MetalStitcher {
                 }
 
                 var uniforms = tileUniformsList[index]
+
+                // 0. Mip chain for the source planes
+                if let blit = cmdBuf.makeBlitCommandEncoder() {
+                    blit.generateMipmaps(for: yTex)
+                    blit.generateMipmaps(for: cbcrTex)
+                    blit.endEncoding()
+                }
 
                 // 1. Project tile onto level-0 equirectangular canvas with Soft-Voronoi weight
                 if let enc = cmdBuf.makeComputeCommandEncoder() {
@@ -296,7 +342,13 @@ final class MetalStitcher {
 
                 cmdBuf.commit()
                 cmdBuf.waitUntilCompleted()
+                if let error = cmdBuf.error {
+                    stitchError = error
+                }
             }
+        }
+        if let stitchError {
+            return .failure(stitchError)
         }
 
         // 4. Reconstruct final panorama by collapsing the 5-level pyramid
@@ -393,9 +445,9 @@ final class MetalStitcher {
             pixelFormat: pixelFormat,
             width: width,
             height: height,
-            mipmapped: false
+            mipmapped: true
         )
-        desc.usage = [.shaderRead]
+        desc.usage = [.shaderRead, .renderTarget]
         desc.storageMode = .shared
 
         guard let texture = device.makeTexture(descriptor: desc) else { return nil }

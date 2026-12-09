@@ -7,6 +7,7 @@ import SceneKit
 import UIKit
 import Combine
 import simd
+import os
 
 enum LensMode: String, CaseIterable, Identifiable {
     case wide1x = "1x"
@@ -51,6 +52,8 @@ struct CapturedTile: Identifiable {
     let iso: Float
     let exposureDuration: Double
     let targetIndex: Int?
+    /// Estimated distance (m) to non-ground scenery, used for parallax compensation.
+    var sceneDepth: Float = 10.0
 }
 
 struct SphereTarget: Identifiable {
@@ -89,8 +92,25 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     @Published var autoCaptureEnabled: Bool = true
     @Published var vignetteStrength: Float = 0.16
     @Published var sharpenStrength: Float = 0.0
-    @Published var stitchResolution: StitchResolution = .uhd4K
+    @Published var stitchResolution: StitchResolution = StitchResolution(rawValue: UserDefaults.standard.integer(forKey: "orbit_res")) ?? .uhd4K {
+        didSet { UserDefaults.standard.set(stitchResolution.rawValue, forKey: "orbit_res") }
+    }
+    /// Narrower seam blending: less double-image ghosting of moving people, slightly harder seams.
+    @Published var ghostReductionEnabled: Bool = UserDefaults.standard.object(forKey: "orbit_ghost") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(ghostReductionEnabled, forKey: "orbit_ghost") }
+    }
     @Published var gainCompensationEnabled: Bool = true
+    @Published var parallaxCompensationEnabled: Bool = UserDefaults.standard.object(forKey: "orbit_parallax") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(parallaxCompensationEnabled, forKey: "orbit_parallax") }
+    }
+    /// How many stops to expose below the first shot's auto exposure, so skies don't clip.
+    @Published var skyProtectionStops: Double = UserDefaults.standard.object(forKey: "orbit_skyProtect") as? Double ?? 0.7 {
+        didSet { UserDefaults.standard.set(skyProtectionStops, forKey: "orbit_skyProtect") }
+    }
+    /// 1x mode: grab a full 12MP 4:3 frame (ARKit high-resolution capture) for every shot.
+    @Published var highResShotsEnabled: Bool = UserDefaults.standard.object(forKey: "orbit_hires") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(highResShotsEnabled, forKey: "orbit_hires") }
+    }
     @Published private(set) var captureFlashTrigger: Int = 0
     @Published private(set) var pivotDriftCentimeters: Int = 0
     @Published private(set) var isParallaxWarningActive: Bool = false
@@ -128,6 +148,11 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     private var latestDeviceOrientationARWorld: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var hasValidMotionAttitude: Bool = false
     private var pendingUltraWideManualCapture: Bool = false
+    private var ultraWideFrameInFlight: Bool = false
+    private var motionHistory: [(t: Double, q: simd_quatf)] = []
+    private var stitchCancelRequested: Bool = false
+    private var usesHighResFormat: Bool = false
+    private var pendingHighResToken: UUID?
     private var activeUltraWideDevice: AVCaptureDevice?
 
     // Alignment & stability tracking
@@ -283,6 +308,8 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     }
 
     private func clearCaptureStateOnly() {
+        pendingHighResToken = nil
+        isCapturingFrame = false
         autoStitchFired = false
         capturedTiles.removeAll()
         stitchedImage = nil
@@ -312,17 +339,31 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         config.planeDetection = []
         config.environmentTexturing = .none
 
-        var bestFormat: ARConfiguration.VideoFormat?
-        var bestPixels: CGFloat = 0
-        for f in ARWorldTrackingConfiguration.supportedVideoFormats where f.captureDevicePosition == .back {
-            let px: CGFloat = f.imageResolution.width * f.imageResolution.height
-            if px > bestPixels {
-                bestPixels = px
-                bestFormat = f
+        // 4:3 gives the widest field of view in portrait (about 53 degrees instead of 41 for 16:9),
+        // which is what the dot spacing assumes. The format ARKit recommends for high-resolution
+        // capture is 4:3 and lets every shot be a full 12MP frame.
+        usesHighResFormat = false
+        if let recommended = ARWorldTrackingConfiguration.recommendedVideoFormatForHighResolutionFrameCapturing {
+            config.videoFormat = recommended
+            usesHighResFormat = true
+        } else {
+            var bestFormat: ARConfiguration.VideoFormat?
+            var bestPixels: CGFloat = 0
+            var bestIsFourThree = false
+            for f in ARWorldTrackingConfiguration.supportedVideoFormats where f.captureDevicePosition == .back {
+                let w = f.imageResolution.width
+                let h = f.imageResolution.height
+                let px = w * h
+                let fourThree = abs(w / h - 4.0 / 3.0) < 0.05
+                if (fourThree && !bestIsFourThree) || (fourThree == bestIsFourThree && px > bestPixels) {
+                    bestPixels = px
+                    bestFormat = f
+                    bestIsFourThree = fourThree
+                }
             }
-        }
-        if let bestFormat {
-            config.videoFormat = bestFormat
+            if let bestFormat {
+                config.videoFormat = bestFormat
+            }
         }
 
         trackingStateText = "Initializing AR..."
@@ -360,6 +401,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         stateLock.lock()
         hasValidMotionAttitude = false
         pendingUltraWideManualCapture = false
+        motionHistory.removeAll()
         stateLock.unlock()
 
         captureSessionQueue.async { [weak self] in
@@ -473,6 +515,12 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
             self.stateLock.lock()
             self.latestDeviceOrientationARWorld = devToARWorld
             self.hasValidMotionAttitude = true
+            if let stamp = motion?.timestamp {
+                self.motionHistory.append((stamp, devToARWorld))
+                if self.motionHistory.count > 90 {
+                    self.motionHistory.removeFirst(self.motionHistory.count - 90)
+                }
+            }
             self.stateLock.unlock()
 
             // Drive the transparent 3D dot overlay camera directly at 60Hz
@@ -517,6 +565,13 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         }
     }
 
+    func cancelStitch() {
+        stateLock.lock()
+        stitchCancelRequested = true
+        stateLock.unlock()
+        stitchStatusMessage = "Cancelling..."
+    }
+
     /// Runs the Metal Soft-Voronoi multi-band pyramid stitcher on all captured tiles.
     func stitchPanorama() {
         guard !isStitching else { return }
@@ -532,12 +587,40 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         let tilesSnapshot = capturedTiles
         let vig = vignetteStrength
         let sharp = sharpenStrength
-        let res = stitchResolution
+        var res = stitchResolution
         let gainComp = gainCompensationEnabled
+        let parallax = parallaxCompensationEnabled
+        let seamStart: Float = ghostReductionEnabled ? 0.96 : 0.84
+
+        var thermalNote = ""
+        let thermal = ProcessInfo.processInfo.thermalState
+        if (thermal == .serious || thermal == .critical) && res == .uhd6K {
+            res = .uhd4K
+            thermalNote = " (iPhone is hot, using 4K)"
+        }
+
+        // Rough GPU/CPU memory the stitch needs; step down from 6K or stop instead of being killed.
+        var memoryNote = ""
+        let available = Int(os_proc_available_memory())
+        if available > 0 {
+            func bytesNeeded(_ r: StitchResolution) -> Int { r.width * r.height * 44 + 80_000_000 }
+            if available < bytesNeeded(res) {
+                if res == .uhd6K && available >= bytesNeeded(.uhd4K) {
+                    res = .uhd4K
+                    memoryNote = " (low memory, using 4K)"
+                } else {
+                    errorMessage = "Not enough free memory to stitch. Close other apps or undo a few shots, then try again."
+                    return
+                }
+            }
+        }
+        stateLock.lock()
+        stitchCancelRequested = false
+        stateLock.unlock()
 
         isStitching = true
         stitchProgress = 0.0
-        stitchStatusMessage = "Preparing \(tilesSnapshot.count) tiles for \(res.label) stitch..."
+        stitchStatusMessage = "Preparing \(tilesSnapshot.count) tiles for \(res.label) stitch\(memoryNote)\(thermalNote)..."
         errorMessage = nil
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -549,6 +632,14 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
                 vignetteStrength: vig,
                 sharpenStrength: sharp,
                 enableGainCompensation: gainComp,
+                enableParallax: parallax,
+                seamStart: seamStart,
+                shouldCancel: { [weak self] in
+                    guard let self else { return true }
+                    self.stateLock.lock()
+                    defer { self.stateLock.unlock() }
+                    return self.stitchCancelRequested
+                },
                 progressHandler: { progress, message in
                     DispatchQueue.main.async {
                         self.stitchProgress = progress
@@ -566,7 +657,11 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
                     self.stitchedImage = image
                     self.isPresentingViewer = true
                 case .failure(let error):
-                    self.errorMessage = "Stitching failed: \(error.localizedDescription)"
+                    if case MetalStitcherError.cancelled = error {
+                        self.stitchStatusMessage = ""
+                    } else {
+                        self.errorMessage = "Stitching failed: \(error.localizedDescription)"
+                    }
                 }
             }
         }
@@ -708,6 +803,16 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         }
     }
 
+    func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool {
+        true
+    }
+
+    func sessionInterruptionEnded(_ session: ARSession) {
+        if lockController.isLocked {
+            lockController.enforceLockIfDrifted(force: true)
+        }
+    }
+
     func session(_ session: ARSession, didFailWithError error: Error) {
         DispatchQueue.main.async {
             self.errorMessage = "ARSession error: \(error.localizedDescription)"
@@ -717,51 +822,84 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     // MARK: - 0.5x AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard lensMode == .ultraWide05x else { return }
-
-        if lockController.isLocked {
-            lockController.enforceLockIfDrifted()
-        }
-
         stateLock.lock()
-        let devToARWorld = latestDeviceOrientationARWorld
-        let hasMotion = hasValidMotionAttitude
-        let manualRequested = pendingUltraWideManualCapture
-        if manualRequested {
-            pendingUltraWideManualCapture = false
-        }
-        stateLock.unlock()
-
-        guard hasMotion else { return }
-
-        // Camera sensor space -> Device space is -90° around +Z (matches native iPhone back camera orientation)
-        let qCamToDevice = simd_quatf(angle: -.pi / 2.0, axis: SIMD3<Float>(0, 0, 1))
-        let qCamToARWorld = devToARWorld * qCamToDevice
-        let cameraTransform = simd_float4x4(qCamToARWorld)
-        let forward = cameraForwardVector(from: cameraTransform)
-
-        let timestamp = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-
-        if manualRequested {
-            let matchingIndex = nearestUncapturedTarget(to: forward, withinDegrees: 24.0)?.index
-            captureUltraWideSampleBuffer(sampleBuffer, cameraTransform: cameraTransform, targetIndex: matchingIndex)
+        if ultraWideFrameInFlight || !hasValidMotionAttitude {
+            stateLock.unlock()
             return
         }
+        ultraWideFrameInFlight = true
+        // The camera pipeline delivers frames 30-60 ms late; use the gyro orientation from the
+        // moment the frame was captured, not the latest one (that is ~1 degree off at 20 deg/s).
+        let framePTS = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        let devToARWorld = orientation(atTime: framePTS)
+        let manualRequested = pendingUltraWideManualCapture
+        pendingUltraWideManualCapture = false
+        stateLock.unlock()
 
-        processAlignmentAndAutoCapture(
-            forward: forward,
-            timestamp: timestamp,
-            arrowProvider: { targetDir, angleDeg in
-                self.computeGyroScreenDirectionArrow(
-                    devToARWorld: devToARWorld,
-                    targetDir: targetDir,
-                    angleDegrees: angleDeg
-                )
-            },
-            onAutoCapture: { targetIdx in
-                self.captureUltraWideSampleBuffer(sampleBuffer, cameraTransform: cameraTransform, targetIndex: targetIdx)
+        // Targets, tiles and alignment state all live on the main thread, so frames are handled
+        // there. Only one frame is in flight at a time and the rest are dropped.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.ultraWideFrameInFlight = false
+                self.stateLock.unlock()
             }
-        )
+            guard self.lensMode == .ultraWide05x else { return }
+
+            if self.lockController.isLocked {
+                self.lockController.enforceLockIfDrifted()
+            }
+
+            // Camera sensor space -> Device space is -90 degrees around +Z (matches native iPhone back camera orientation)
+            let qCamToDevice = simd_quatf(angle: -.pi / 2.0, axis: SIMD3<Float>(0, 0, 1))
+            let qCamToARWorld = devToARWorld * qCamToDevice
+            let cameraTransform = simd_float4x4(qCamToARWorld)
+            let forward = self.cameraForwardVector(from: cameraTransform)
+
+            let timestamp = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+
+            if manualRequested {
+                let matchingIndex = self.nearestUncapturedTarget(to: forward, withinDegrees: 24.0)?.index
+                self.captureUltraWideSampleBuffer(sampleBuffer, cameraTransform: cameraTransform, targetIndex: matchingIndex)
+                return
+            }
+
+            self.processAlignmentAndAutoCapture(
+                forward: forward,
+                timestamp: timestamp,
+                arrowProvider: { targetDir, angleDeg in
+                    self.computeGyroScreenDirectionArrow(
+                        devToARWorld: devToARWorld,
+                        targetDir: targetDir,
+                        angleDegrees: angleDeg
+                    )
+                },
+                onAutoCapture: { targetIdx in
+                    self.captureUltraWideSampleBuffer(sampleBuffer, cameraTransform: cameraTransform, targetIndex: targetIdx)
+                }
+            )
+        }
+    }
+
+    /// Gyro orientation interpolated to a frame timestamp. Caller must hold `stateLock`.
+    private func orientation(atTime t: Double) -> simd_quatf {
+        guard let first = motionHistory.first, let last = motionHistory.last else {
+            return latestDeviceOrientationARWorld
+        }
+        // Different clocks or stale data: fall back to the newest sample.
+        if t >= last.t || abs(t - last.t) > 0.5 { return last.q }
+        if t <= first.t { return first.q }
+        var lo = 0
+        var hi = motionHistory.count - 1
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if motionHistory[mid].t <= t { lo = mid } else { hi = mid }
+        }
+        let a = motionHistory[lo]
+        let b = motionHistory[hi]
+        let f = Float((t - a.t) / max(1e-6, b.t - a.t))
+        return simd_slerp(a.q, b.q, f)
     }
 
     // MARK: - Shared Alignment & Auto-Capture Engine
@@ -798,7 +936,11 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
         let threshold = (lensMode == .ultraWide05x) ? 8.5 : alignmentThresholdDegrees
         let isWithinThreshold = nearest.angleDegrees <= threshold
-        let isSteady = angularVelocityDeg <= maxAngularVelocityDegPerSec
+        // Allow roughly 0.06 degrees of motion during the exposure (about 3 px of blur at 12MP):
+        // fast in daylight, much slower in dim light.
+        let exposureSeconds = max(1e-4, lockController.currentExposureValues().duration)
+        let blurLimitDegPerSec = Float(min(Double(maxAngularVelocityDegPerSec), max(5.0, 0.06 / exposureSeconds)))
+        let isSteady = angularVelocityDeg <= blurLimitDegPerSec
 
         if isWithinThreshold && isSteady && autoCaptureEnabled && !isStitching && !isPresentingViewer && !isCapturingFrame
             && capturedTiles.count < targets.count + 12 {
@@ -860,17 +1002,60 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         isCapturingFrame = true
 
         if !lockController.isLocked {
+            // The frame in hand was exposed before the lock, so wait for the locked exposure to
+            // take effect and grab a fresh one. Otherwise shot #1 would be brighter than the rest.
             lockController.lockAllParametersSync()
-        } else {
-            lockController.enforceLockIfDrifted(force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                guard self.lensMode == .wide1x, let fresh = self.session.currentFrame else {
+                    self.isCapturingFrame = false
+                    return
+                }
+                self.continueARCapture(fresh, targetIndex: targetIndex)
+            }
+            return
         }
 
+        lockController.enforceLockIfDrifted(force: true)
+        continueARCapture(frame, targetIndex: targetIndex)
+    }
+
+    private func continueARCapture(_ frame: ARFrame, targetIndex: Int?) {
         if pivotOrigin == nil {
             let t = frame.camera.transform.columns.3
             pivotOrigin = simd_float3(t.x, t.y, t.z)
         }
 
-        guard let copiedTile = copyPixelBufferToTile(
+        let depth = estimateSceneDepth(from: frame)
+
+        guard highResShotsEnabled, usesHighResFormat else {
+            finishARCapture(frame, targetIndex: targetIndex, sceneDepth: depth)
+            return
+        }
+
+        // Ask ARKit for a full 12MP frame; fall back to the live frame if it fails or is slow.
+        let token = UUID()
+        pendingHighResToken = token
+        session.captureHighResolutionFrame { [weak self] hiRes, _ in
+            DispatchQueue.main.async {
+                guard let self, self.pendingHighResToken == token else { return }
+                self.pendingHighResToken = nil
+                self.finishARCapture(hiRes ?? frame, targetIndex: targetIndex, sceneDepth: depth)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, self.pendingHighResToken == token else { return }
+            self.pendingHighResToken = nil
+            self.finishARCapture(frame, targetIndex: targetIndex, sceneDepth: depth)
+        }
+    }
+
+    private func finishARCapture(_ frame: ARFrame, targetIndex: Int?, sceneDepth: Float) {
+        guard lensMode == .wide1x else {
+            isCapturingFrame = false
+            return
+        }
+        guard var tile = copyPixelBufferToTile(
             pixelBuffer: frame.capturedImage,
             transform: frame.camera.transform,
             intrinsics: frame.camera.intrinsics,
@@ -879,8 +1064,27 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
             isCapturingFrame = false
             return
         }
+        tile.sceneDepth = sceneDepth
+        commitCapturedTile(tile, targetIndex: targetIndex)
+    }
 
-        commitCapturedTile(copiedTile, targetIndex: targetIndex)
+    /// Rough distance to the surroundings from ARKit's sparse feature points. Ground points are
+    /// ignored (the stitcher handles the ground separately) and a high percentile is used so that
+    /// a wrong guess errs towards "far", which means less correction rather than wrong correction.
+    private func estimateSceneDepth(from frame: ARFrame) -> Float {
+        let t = frame.camera.transform.columns.3
+        let cam = simd_float3(t.x, t.y, t.z)
+        guard let points = frame.rawFeaturePoints?.points else { return 10.0 }
+        var distances: [Float] = []
+        distances.reserveCapacity(points.count)
+        for p in points where p.y > cam.y - 0.6 {
+            let d = simd_distance(p, cam)
+            if d > 0.5 { distances.append(d) }
+        }
+        guard distances.count >= 20 else { return 10.0 }
+        distances.sort()
+        let value = distances[Int(Float(distances.count) * 0.7)]
+        return min(40.0, max(3.0, value))
     }
 
     private func captureUltraWideSampleBuffer(
@@ -893,10 +1097,18 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         isCapturingFrame = true
 
         if !lockController.isLocked {
+            // Lock now, then re-request the shot once the locked exposure has settled.
             lockController.lockAllParametersSync()
-        } else {
-            lockController.enforceLockIfDrifted(force: true)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.isCapturingFrame = false
+                self.stateLock.lock()
+                self.pendingUltraWideManualCapture = true
+                self.stateLock.unlock()
+            }
+            return
         }
+        lockController.enforceLockIfDrifted(force: true)
 
         // Read hardware-delivered per-frame intrinsics when available; fall back to exact FOV geometry
         let yWidth = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)

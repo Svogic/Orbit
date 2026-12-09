@@ -94,7 +94,7 @@ struct Sphere360ToolView: View {
         }
         .sheet(isPresented: $showSettingsSheet) {
             StitchSettingsSheet(manager: manager)
-                .presentationDetents([.medium])
+                .presentationDetents([.medium, .large])
         }
         .alert("Orbit", isPresented: Binding(
             get: { manager.errorMessage != nil },
@@ -347,12 +347,19 @@ struct Sphere360ToolView: View {
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.8))
                     .multilineTextAlignment(.center)
+                Text("Keep Orbit open until it finishes")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.55))
                 ProgressView(value: Double(manager.stitchProgress))
                     .tint(CU.Palette.sphere)
                     .frame(width: 240)
                 Text("\(Int(round(manager.stitchProgress * 100)))%")
                     .font(.system(.caption, design: .monospaced).weight(.semibold))
                     .foregroundColor(CU.Palette.sphere)
+                Button("Cancel") { manager.cancelStitch() }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .padding(.top, 2)
             }
             .padding(28)
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
@@ -426,6 +433,8 @@ private struct StitchSettingsSheet: View {
                     }
                     .pickerStyle(.segmented)
 
+                    Toggle("Reduce ghosting (moving people)", isOn: $manager.ghostReductionEnabled)
+
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("Sharpening")
@@ -442,6 +451,8 @@ private struct StitchSettingsSheet: View {
                     Toggle("Auto-capture when aligned", isOn: $manager.autoCaptureEnabled)
                     Toggle("Stitch when all shots are captured", isOn: $manager.autoStitchWhenComplete)
                     Toggle("Match exposure between shots", isOn: $manager.gainCompensationEnabled)
+                    Toggle("Correct parallax (1x mode)", isOn: $manager.parallaxCompensationEnabled)
+                    Toggle("12MP shots (1x mode)", isOn: $manager.highResShotsEnabled)
                 }
 
                 Section {
@@ -455,10 +466,20 @@ private struct StitchSettingsSheet: View {
                         }
                         Slider(value: $manager.vignetteStrength, in: 0.0...0.35, step: 0.02)
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Sky protection")
+                            Spacer()
+                            Text(String(format: "-%.1f EV", manager.skyProtectionStops))
+                                .foregroundColor(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(value: $manager.skyProtectionStops, in: 0.0...1.5, step: 0.1)
+                    }
                 } header: {
                     Text("Lens")
                 } footer: {
-                    Text("Exposure, white balance and focus lock on the first shot. The defaults (0.16 vignette, no sharpening) suit most scenes.")
+                    Text("Exposure, white balance and focus lock on the first shot. The defaults (0.16 vignette, no sharpening, -0.7 EV sky protection) suit most scenes. Sky protection applies when the first shot is taken.")
                 }
             }
             .cuFormStyle()

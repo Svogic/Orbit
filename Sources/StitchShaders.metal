@@ -10,6 +10,12 @@ struct TileProjectionUniforms {
     float vignetteK2;
     float exposureGain;
     float _pad;
+    float3 camOffset;   // camera position minus panorama pivot (world space, metres)
+    float sceneDepth;   // assumed distance to non-ground scenery (metres)
+    float camHeight;    // assumed height of the pivot above the ground (metres)
+    float seamStart;    // where the Soft-Voronoi blend begins (higher = narrower blend, less ghosting)
+    float _pad2;
+    float _pad3;
 };
 
 struct FinalizeUniforms {
@@ -33,10 +39,27 @@ static inline float3 linearToSrgb(float3 c) {
     return clamp(select(high, low, c <= 0.0031308f), 0.0f, 1.0f);
 }
 
+/// Compresses highlights on luminance and scales RGB together, so bright blue sky and
+/// clouds keep their hue instead of drifting to cyan.
 static inline float3 softHighlightRolloff(float3 c) {
-    float3 x = max(c, 0.0f);
-    float3 knee = 0.88f + (x - 0.88f) / (1.0f + (x - 0.88f) * 1.4f);
-    return select(x, knee, x > 0.88f);
+    c = max(c, 0.0f);
+    float L = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+    if (L > 0.88f) {
+        float Lc = 0.88f + (L - 0.88f) / (1.0f + (L - 0.88f) * 1.4f);
+        c *= (Lc / L);
+    }
+    float m = max(c.r, max(c.g, c.b));
+    return (m > 1.0f) ? (c / m) : c;
+}
+
+/// Distance along an output ray to the surface it is assumed to hit. Downward rays hit a
+/// ground plane, everything else hits a sphere of the estimated scene depth.
+static inline float rayHitDistance(float3 dir, constant TileProjectionUniforms& u) {
+    float d = u.sceneDepth;
+    if (dir.y < -0.05f) {
+        d = min(d, u.camHeight / (-dir.y));
+    }
+    return d;
 }
 
 static inline bool projectEquirectPixelToTileUV(
@@ -58,7 +81,9 @@ static inline bool projectEquirectPixelToTileUV(
         -cosLat * cos(lon)
     );
 
-    float3 dirCam = u.worldToCamera * dirWorld;
+    // Ray from the real camera position (not the pivot) to the assumed surface point.
+    float3 hitPoint = dirWorld * rayHitDistance(dirWorld, u);
+    float3 dirCam = normalize(u.worldToCamera * (hitPoint - u.camOffset));
     if (dirCam.z >= -0.05f) {
         return false;
     }
@@ -139,10 +164,13 @@ kernel void projectTileToEquirect(
         return;
     }
 
-    constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+    constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
 
-    float yVal = yTex.sample(linearClamp, uv).r;
-    float2 cbcr = cbcrTex.sample(linearClamp, uv).rg;
+    // Pick a mip level from how many source pixels land on one output pixel (kills aliasing).
+    float srcPxPerOutPx = u.intrinsics[0][0] / (zFront * zFront) * (2.0f * M_PI_F / u.outputSize.x);
+    float lod = max(0.0f, log2(max(srcPxPerOutPx, 1e-3f)) - 0.5f);
+    float yVal = yTex.sample(linearClamp, uv, level(lod)).r;
+    float2 cbcr = cbcrTex.sample(linearClamp, uv, level(max(0.0f, lod - 1.0f))).rg;
     float4 ycbcr = float4(yVal, cbcr.x, cbcr.y, 1.0f);
 
     const float4x4 ycbcrToRGB = float4x4(
@@ -167,7 +195,7 @@ kernel void projectTileToEquirect(
     float myScore = computeTileCenterScore(uv, zFront);
     float bestScore = max(bestScoreTex.read(gid).r, 1e-5f);
     float ratio = clamp(myScore / bestScore, 0.0f, 1.0f);
-    float softVoronoi = smoothstep(0.84f, 1.0f, ratio);
+    float softVoronoi = smoothstep(u.seamStart, 1.0f, ratio);
     float weight = softVoronoi * softVoronoi + 1e-4f * myScore;
 
     outPremulColor.write(float4(linearRGB, 1.0f), gid);
