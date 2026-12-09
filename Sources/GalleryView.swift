@@ -265,8 +265,11 @@ struct GalleryEntryButton: View {
         .accessibilityLabel("Gallery")
         .task(id: store.items.first?.id) {
             if let first = store.items.first {
-                thumb = GalleryStore.shared.cachedThumbnail(for: first)
-                    ?? (await GalleryStore.shared.thumbnail(for: first))
+                if let cached = GalleryStore.shared.cachedThumbnail(for: first) {
+                    thumb = cached
+                } else {
+                    thumb = await GalleryStore.shared.thumbnail(for: first)
+                }
             } else {
                 thumb = nil
             }
