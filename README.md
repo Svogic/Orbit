@@ -11,6 +11,8 @@
 - Shutter is gated on motion blur (slower dim light = steadier hold required)
 - Memory-aware stitching with cancel, plus an optional ghost-reduction mode
 - Built-in viewer with gyro look-around
+- Gallery: every stitched 360° is saved inside the app automatically (also visible in the Files app), with share, save to Photos and delete
+- Stitching pauses safely (shots kept) if you leave the app, instead of crashing
 - Saved with GPano metadata so Google Photos, Facebook and most 360 viewers open it as a sphere (Apple Photos shows it as a flat panorama)
 - 1x mode captures full 12MP 4:3 frames (ARKit high-resolution capture) for sharper results
 

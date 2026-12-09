@@ -8,6 +8,9 @@ struct Sphere360ToolView: View {
     @StateObject private var manager = Sphere360Manager()
     @State private var showSettingsSheet: Bool = false
     @State private var flashOpacity: Double = 0.0
+    @State private var pendingLens: LensMode?
+    @State private var showGallery: Bool = false
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -18,6 +21,23 @@ struct Sphere360ToolView: View {
             } else {
                 UltraWideCameraContainerView(manager: manager)
                     .ignoresSafeArea()
+            }
+
+            // Shown while a camera is starting, so a slow lens switch never looks like a crash
+            if manager.isCameraStarting {
+                ZStack {
+                    Color.black
+                    VStack(spacing: 10) {
+                        ProgressView()
+                            .tint(.white)
+                        Text("Starting camera")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(.white.opacity(0.7))
+                    }
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
 
             // Subtle top & bottom gradient scrims for clean legibility over bright scenes
@@ -68,6 +88,33 @@ struct Sphere360ToolView: View {
             if manager.isStitching {
                 stitchingProgressOverlay
             }
+
+            // Gallery lives on its own host view: SwiftUI only reliably supports one cover per view
+            Color.clear
+                .frame(width: 0, height: 0)
+                .fullScreenCover(isPresented: $showGallery) {
+                    GalleryView { showGallery = false }
+                }
+        }
+        .onChange(of: showGallery) { _, shown in
+            manager.captureSuspended = shown
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { manager.appDidEnterBackground() }
+        }
+        .animation(.easeOut(duration: 0.25), value: manager.isCameraStarting)
+        .confirmationDialog(
+            "Switch lens?",
+            isPresented: Binding(get: { pendingLens != nil }, set: { if !$0 { pendingLens = nil } }),
+            titleVisibility: .visible
+        ) {
+            Button("Switch and discard \(manager.capturedTiles.count) shots", role: .destructive) {
+                if let mode = pendingLens { manager.switchLensMode(mode) }
+                pendingLens = nil
+            }
+            Button("Keep capturing", role: .cancel) { pendingLens = nil }
+        } message: {
+            Text("Shots from the two lenses can't be combined.")
         }
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
@@ -87,7 +134,7 @@ struct Sphere360ToolView: View {
         }
         .fullScreenCover(isPresented: $manager.isPresentingViewer) {
             if let stitched = manager.stitchedImage {
-                SphereViewerView(image: stitched) {
+                SphereViewerView(image: stitched, galleryItem: manager.stitchedGalleryItem) {
                     manager.isPresentingViewer = false
                 }
             }
@@ -156,20 +203,8 @@ struct Sphere360ToolView: View {
                         .cuGlass(Capsule())
                 }
 
-                // Quick reopen button for last stitched 360° (so pressing Back never loses your capture)
-                if let lastImg = manager.stitchedImage {
-                    Button {
-                        manager.isPresentingViewer = true
-                    } label: {
-                        Image(uiImage: lastImg)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 36, height: 36)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(CU.Palette.sphere, lineWidth: 1.5))
-                    }
-                    .accessibilityLabel("View last stitched 360")
-                }
+                // Gallery: every stitched 360° is saved here automatically
+                GalleryEntryButton { showGallery = true }
 
                 // Settings button
                 CUIconButton(systemName: "slider.horizontal.3", label: "Stitch settings") {
@@ -210,17 +245,45 @@ struct Sphere360ToolView: View {
         .animation(.easeInOut(duration: 0.2), value: manager.lockController.isLocked)
     }
 
+    // MARK: - Capture hint
+
+    private var captureHint: String? {
+        if manager.isStitching || manager.isSphereComplete || manager.isCameraStarting { return nil }
+        if manager.lensMode == .wide1x && manager.trackingStateText == "Move Slower" { return "Move slower" }
+        if manager.lensMode == .wide1x && manager.trackingStateText == "Low Visual Detail" {
+            return "Point at something with more detail"
+        }
+        if manager.isAlignedWithTarget { return "Hold steady" }
+        if manager.capturedTiles.isEmpty { return "Tilt until the ring meets a dot" }
+        return manager.showDirectionArrow ? "Follow the arrow to the next dot" : nil
+    }
+
     // MARK: - Bottom Control Deck
 
     private var bottomControlDeck: some View {
         VStack(spacing: 12) {
+            if let hint = captureHint {
+                Text(hint)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundColor(.white)
+                    .shadow(color: .black.opacity(0.8), radius: 3)
+                    .multilineTextAlignment(.center)
+                    .transition(.opacity)
+                    .id(hint)
+            }
+
             // Apple-Camera-style 0.5x / 1x lens switcher (when device has Ultra-Wide)
             if manager.isUltraWideAvailable {
                 HStack(spacing: 6) {
                     ForEach([LensMode.ultraWide05x, LensMode.wide1x]) { mode in
                         let selected = manager.lensMode == mode
                         Button {
-                            manager.switchLensMode(mode)
+                            guard mode != manager.lensMode else { return }
+                            if manager.capturedTiles.isEmpty {
+                                manager.switchLensMode(mode)
+                            } else {
+                                pendingLens = mode
+                            }
                         } label: {
                             Text(mode == .ultraWide05x ? "0.5×" : "1×")
                                 .font(.system(size: 13, weight: .semibold))
@@ -231,7 +294,7 @@ struct Sphere360ToolView: View {
                                     in: Circle()
                                 )
                         }
-                        .disabled(manager.isStitching)
+                        .disabled(manager.isStitching || manager.isCameraStarting)
                     }
                 }
                 .padding(.horizontal, 6)

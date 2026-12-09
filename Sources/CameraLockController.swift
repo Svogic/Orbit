@@ -147,7 +147,9 @@ final class CameraLockController: ObservableObject {
             // Sky protection: auto-exposure from the first shot often clips bright skies when
             // that shot faces trees or ground, so expose a little darker than it chose.
             let biasStops = UserDefaults.standard.object(forKey: "orbit_skyProtect") as? Double ?? 0.7
-            if biasStops > 0.01 {
+            // Only for bright scenes (shutter faster than 1/60 s): indoors it just adds noise.
+            let isBrightScene = CMTimeGetSeconds(targetDuration) < (1.0 / 60.0)
+            if biasStops > 0.01 && isBrightScene {
                 let factor = pow(2.0, -biasStops)
                 let minSeconds = CMTimeGetSeconds(minDuration)
                 var seconds = CMTimeGetSeconds(targetDuration) * factor

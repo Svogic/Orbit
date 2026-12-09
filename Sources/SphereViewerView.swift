@@ -10,26 +10,49 @@ import simd
 /// and GPano XMP-tagged JPEG export to the iOS Photos library.
 struct SphereViewerView: View {
     let image: UIImage
+    /// Set when this 360° already lives in the gallery: share/save then use the original file (no re-encode).
+    var galleryItem: GalleryItem? = nil
     let onDismiss: () -> Void
 
     @State private var showFlatEquirect: Bool = false
+    @State private var flatZoom: CGFloat = 1.0
+    @State private var flatBaseZoom: CGFloat = 1.0
     @State private var useGyroscope: Bool = false
     @State private var isSaving: Bool = false
     @State private var saveBannerText: String?
     @State private var saveSucceeded: Bool = false
     @State private var shareFileURL: URL?
     @State private var isPreparingShare: Bool = false
+    @State private var shareIsTemporary: Bool = false
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             if showFlatEquirect {
-                ScrollView([.horizontal, .vertical], showsIndicators: false) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                GeometryReader { geo in
+                    ScrollView([.horizontal, .vertical], showsIndicators: false) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(2, contentMode: .fit)
+                            .frame(width: geo.size.width * flatZoom)
+                            .frame(minHeight: geo.size.height)
+                    }
+                    .gesture(
+                        MagnifyGesture()
+                            .onChanged { value in
+                                flatZoom = min(6.0, max(1.0, flatBaseZoom * value.magnification))
+                            }
+                            .onEnded { _ in
+                                flatBaseZoom = flatZoom
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            flatZoom = 1.0
+                            flatBaseZoom = 1.0
+                        }
+                    }
                 }
                 .ignoresSafeArea()
             } else {
@@ -115,7 +138,7 @@ struct SphereViewerView: View {
 
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(showFlatEquirect ? "Equirectangular 2:1" : (useGyroscope ? "Move your iPhone to look around. Pinch to zoom." : "Drag to look around. Pinch to zoom."))
+                        Text(showFlatEquirect ? "Pinch to zoom, double-tap to reset" : (useGyroscope ? "Move your iPhone to look around. Pinch to zoom." : "Drag to look around. Pinch to zoom."))
                             .font(.caption.weight(.medium))
                             .foregroundColor(.white.opacity(0.85))
                         Text("\(Int(image.size.width)) × \(Int(image.size.height))")
@@ -195,12 +218,18 @@ struct SphereViewerView: View {
 
     private func sharePanorama() {
         guard !isPreparingShare else { return }
+        if let item = galleryItem {
+            shareIsTemporary = false
+            shareFileURL = item.url
+            return
+        }
         isPreparingShare = true
         DispatchQueue.global(qos: .userInitiated).async {
-            let url = Self.writeGPanoJPEG(image: image)
+            let url = PanoExport.writeGPanoJPEG(image: image)
             DispatchQueue.main.async {
                 self.isPreparingShare = false
                 if let url {
+                    self.shareIsTemporary = true
                     self.shareFileURL = url
                 } else {
                     self.showTransientBanner("Failed to prepare 360° JPEG.", success: false)
@@ -211,8 +240,9 @@ struct SphereViewerView: View {
 
     private func cleanupShareFile() {
         if let url = shareFileURL {
-            try? FileManager.default.removeItem(at: url)
+            if shareIsTemporary { try? FileManager.default.removeItem(at: url) }
             shareFileURL = nil
+            shareIsTemporary = false
         }
     }
 
@@ -231,7 +261,8 @@ struct SphereViewerView: View {
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
-                guard let tempURL = Self.writeGPanoJPEG(image: image) else {
+                let fileURL: URL? = galleryItem?.url ?? PanoExport.writeGPanoJPEG(image: image)
+                guard let tempURL = fileURL else {
                     DispatchQueue.main.async {
                         self.isSaving = false
                         self.showTransientBanner("Failed to encode GPano 360° JPEG.", success: false)
@@ -243,10 +274,11 @@ struct SphereViewerView: View {
                     let request = PHAssetCreationRequest.forAsset()
                     request.addResource(with: .photo, fileURL: tempURL, options: nil)
                 }) { success, error in
-                    try? FileManager.default.removeItem(at: tempURL)
+                    if self.galleryItem == nil { try? FileManager.default.removeItem(at: tempURL) }
                     DispatchQueue.main.async {
                         self.isSaving = false
                         if success {
+                            if let item = self.galleryItem { GalleryStore.shared.markInPhotos(id: item.id) }
                             self.showTransientBanner("Saved 360° panorama to Photos!", success: true)
                         } else {
                             self.showTransientBanner(error?.localizedDescription ?? "Save failed.", success: false)
@@ -255,60 +287,6 @@ struct SphereViewerView: View {
                 }
             }
         }
-    }
-
-    /// Encodes a high-quality JPEG with standard Google GPano XMP metadata so Photos
-    /// and 360° viewers automatically recognize it as a full spherical panorama.
-    private static func writeGPanoJPEG(image: UIImage) -> URL? {
-        guard let cgImage = image.cgImage else { return nil }
-        let width = cgImage.width
-        let height = cgImage.height
-
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Sphere360_\(UUID().uuidString).jpg")
-
-        guard let destination = CGImageDestinationCreateWithURL(
-            tempURL as CFURL,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-
-        let metadata = CGImageMetadataCreateMutable()
-        let gpanoURI = "http://ns.google.com/photos/1.0/panorama/" as CFString
-        let gpanoPrefix = "GPano" as CFString
-        CGImageMetadataRegisterNamespaceForPrefix(metadata, gpanoURI, gpanoPrefix, nil)
-
-        let tags: [(String, Any)] = [
-            ("GPano:UsePanoramaViewer", "True"),
-            ("GPano:ProjectionType", "equirectangular"),
-            ("GPano:FullPanoWidthPixels", "\(width)"),
-            ("GPano:FullPanoHeightPixels", "\(height)"),
-            ("GPano:CroppedAreaImageWidthPixels", "\(width)"),
-            ("GPano:CroppedAreaImageHeightPixels", "\(height)"),
-            ("GPano:CroppedAreaLeftPixels", "0"),
-            ("GPano:CroppedAreaTopPixels", "0"),
-            ("GPano:InitialViewHeadingDegrees", "0"),
-            ("GPano:InitialViewPitchDegrees", "0"),
-            ("GPano:InitialViewHorizontalFOVDegrees", "90"),
-            ("GPano:StitchingSoftware", "Orbit")
-        ]
-
-        for (path, value) in tags {
-            CGImageMetadataSetValueWithPath(metadata, nil, path as CFString, value as CFTypeRef)
-        }
-
-        let options: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: 0.95
-        ]
-        CGImageDestinationAddImageAndMetadata(destination, cgImage, metadata, options as CFDictionary)
-
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-        return tempURL
     }
 }
 

@@ -82,11 +82,17 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     @Published private(set) var targetDirectionAngleRadians: Float = 0.0
     @Published private(set) var showDirectionArrow: Bool = false
     @Published private(set) var trackingStateText: String = "Initializing..."
+    /// True from the moment a camera is (re)started until its first frame arrives.
+    @Published private(set) var isCameraStarting: Bool = true
     @Published private(set) var isStitching: Bool = false
     @Published private(set) var stitchProgress: Float = 0.0
     @Published private(set) var stitchStatusMessage: String = ""
     @Published var stitchedImage: UIImage?
+    /// The gallery entry for `stitchedImage` (every finished stitch is auto-saved).
+    @Published var stitchedGalleryItem: GalleryItem?
     @Published var isPresentingViewer: Bool = false
+    /// True while a screen covers the camera (gallery), so auto-capture can't fire behind it.
+    var captureSuspended: Bool = false
     @Published var errorMessage: String?
 
     @Published var autoCaptureEnabled: Bool = true
@@ -149,8 +155,12 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     private var hasValidMotionAttitude: Bool = false
     private var pendingUltraWideManualCapture: Bool = false
     private var ultraWideFrameInFlight: Bool = false
+    private var awaitingFirstFrame: Bool = false
+    private var startGeneration: Int = 0
     private var motionHistory: [(t: Double, q: simd_quatf)] = []
     private var stitchCancelRequested: Bool = false
+    private var stitchInterruptedByBackground: Bool = false
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var usesHighResFormat: Bool = false
     private var pendingHighResToken: UUID?
     private var activeUltraWideDevice: AVCaptureDevice?
@@ -260,6 +270,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         }
 
         pauseSession()
+        lockController.unlockAllParameters()   // releases the lock on the lens we are leaving
         lensMode = newMode
         lockController.setActiveLens(isUltraWide: newMode == .ultraWide05x)
 
@@ -278,6 +289,18 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     func startSession() {
         feedbackGenerator.prepare()
+
+        startGeneration += 1
+        let generation = startGeneration
+        isCameraStarting = true
+        stateLock.lock()
+        awaitingFirstFrame = true
+        stateLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            guard let self, self.startGeneration == generation else { return }
+            self.isCameraStarting = false   // never leave the spinner up forever
+        }
+
         if lensMode == .wide1x {
             stopUltraWideSession { [weak self] in
                 DispatchQueue.main.async {
@@ -377,9 +400,14 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     private func startUltraWideSession() {
         trackingStateText = "0.5x Gyro Ready"
         startMotionUpdates()
+        startUltraWideRunning(attempt: 0)
+    }
 
-        // Brief handoff delay so ARSession fully releases camera hardware before AVCaptureSession starts
-        captureSessionQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+    /// ARKit can hold the camera for a moment after pause(), which leaves the ultra-wide session
+    /// interrupted (a black preview). Wait for the handoff, then verify and retry if needed.
+    private func startUltraWideRunning(attempt: Int) {
+        let delay: Double = attempt == 0 ? 0.4 : 0.7
+        captureSessionQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self else { return }
             let stillUltraWide = DispatchQueue.main.sync { self.lensMode == .ultraWide05x }
             guard stillUltraWide else { return }
@@ -390,8 +418,22 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
             if !self.ultraWideCaptureSession.isRunning {
                 self.ultraWideCaptureSession.startRunning()
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                self.lockController.prepareDeviceForPanorama()
+            if attempt == 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    self.lockController.prepareDeviceForPanorama()
+                }
+            }
+
+            self.captureSessionQueue.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self else { return }
+                let still = DispatchQueue.main.sync { self.lensMode == .ultraWide05x }
+                guard still, attempt < 3 else { return }
+                if !self.ultraWideCaptureSession.isRunning || self.ultraWideCaptureSession.isInterrupted {
+                    if self.ultraWideCaptureSession.isRunning {
+                        self.ultraWideCaptureSession.stopRunning()
+                    }
+                    self.startUltraWideRunning(attempt: attempt + 1)
+                }
             }
         }
     }
@@ -552,7 +594,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     /// Manually captures the current frame in either 1x ARKit or 0.5x Ultra-Wide mode.
     func manualCapture() {
-        guard !isStitching, !isPresentingViewer else { return }
+        guard !isStitching, !isPresentingViewer, !captureSuspended else { return }
         if lensMode == .wide1x {
             guard let frame = session.currentFrame else { return }
             let forward = cameraForwardVector(from: frame.camera.transform)
@@ -562,6 +604,26 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
             stateLock.lock()
             pendingUltraWideManualCapture = true
             stateLock.unlock()
+        }
+    }
+
+    /// iOS kills apps that submit GPU work from the background, so a stitch in progress is stopped
+    /// cleanly (shots are kept) when the app leaves the screen.
+    func appDidEnterBackground() {
+        guard isStitching else { return }
+        stitchInterruptedByBackground = true
+        cancelStitch()
+        if backgroundTaskID == .invalid {
+            backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "orbit.cancelStitch") { [weak self] in
+                self?.endBackgroundTask()
+            }
+        }
+    }
+
+    private func endBackgroundTask() {
+        if backgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            backgroundTaskID = .invalid
         }
     }
 
@@ -617,6 +679,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         stateLock.lock()
         stitchCancelRequested = false
         stateLock.unlock()
+        stitchInterruptedByBackground = false
 
         isStitching = true
         stitchProgress = 0.0
@@ -648,17 +711,33 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
                 }
             )
 
+            // Save to the gallery before the viewer opens, so a finished 360 is never lost.
+            var savedItem: GalleryItem?
+            if case .success(let image) = result {
+                savedItem = GalleryStore.shared.addSync(image)
+            }
+
             DispatchQueue.main.async {
                 self.isStitching = false
+                self.endBackgroundTask()
                 switch result {
                 case .success(let image):
                     self.stitchProgress = 1.0
                     self.stitchStatusMessage = "Stitch complete!"
                     self.stitchedImage = image
+                    self.stitchedGalleryItem = savedItem
+                    GalleryStore.shared.reload()
+                    if savedItem == nil {
+                        self.errorMessage = "Stitched, but couldn't save to the gallery (is the iPhone storage full?). Tap Save in the viewer to keep it in Photos."
+                    }
                     self.isPresentingViewer = true
                 case .failure(let error):
                     if case MetalStitcherError.cancelled = error {
                         self.stitchStatusMessage = ""
+                        if self.stitchInterruptedByBackground {
+                            self.stitchInterruptedByBackground = false
+                            self.errorMessage = "Stitching was paused because Orbit left the screen. Your shots are kept. Tap Stitch to run it again."
+                        }
                     } else {
                         self.errorMessage = "Stitching failed: \(error.localizedDescription)"
                     }
@@ -749,6 +828,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard lensMode == .wide1x else { return }
+        if isCameraStarting { isCameraStarting = false }
 
         if lockController.isLocked {
             lockController.enforceLockIfDrifted()
@@ -822,6 +902,14 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
     // MARK: - 0.5x AVCaptureVideoDataOutputSampleBufferDelegate
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        stateLock.lock()
+        let isFirstFrame = awaitingFirstFrame
+        awaitingFirstFrame = false
+        stateLock.unlock()
+        if isFirstFrame {
+            DispatchQueue.main.async { [weak self] in self?.isCameraStarting = false }
+        }
+
         stateLock.lock()
         if ultraWideFrameInFlight || !hasValidMotionAttitude {
             stateLock.unlock()
@@ -942,7 +1030,7 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         let blurLimitDegPerSec = Float(min(Double(maxAngularVelocityDegPerSec), max(5.0, 0.06 / exposureSeconds)))
         let isSteady = angularVelocityDeg <= blurLimitDegPerSec
 
-        if isWithinThreshold && isSteady && autoCaptureEnabled && !isStitching && !isPresentingViewer && !isCapturingFrame
+        if isWithinThreshold && isSteady && autoCaptureEnabled && !isStitching && !isPresentingViewer && !captureSuspended && !isCapturingFrame
             && capturedTiles.count < targets.count + 12 {
             if activeTargetIndex != nearest.index {
                 if let prev = activeTargetIndex, prev < targets.count {
@@ -1083,8 +1171,9 @@ final class Sphere360Manager: NSObject, ObservableObject, ARSessionDelegate, AVC
         }
         guard distances.count >= 20 else { return 10.0 }
         distances.sort()
-        let value = distances[Int(Float(distances.count) * 0.7)]
-        return min(40.0, max(3.0, value))
+        // Median-ish: indoors the walls are close, so a far guess would over-correct.
+        let value = distances[Int(Float(distances.count) * 0.5)]
+        return min(40.0, max(1.0, value))
     }
 
     private func captureUltraWideSampleBuffer(
